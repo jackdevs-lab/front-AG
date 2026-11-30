@@ -698,7 +698,7 @@ export default function LandingPage() {
                         <div className="aspect-video w-full bg-black">
                             <iframe
                                 className="h-full w-full"
-                                src="https://www.youtube.com/embed/aI7TRlqXCBQ?si=D8euSrXPxyk-Jm86"
+                                src="https://www.youtube.com/embed/2QvcY0aHOco?si=5_aH6yee-j_E8hto"
                                 title="Audit Gen Demo"
                                 frameBorder="0"
                                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
