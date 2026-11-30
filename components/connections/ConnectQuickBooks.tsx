@@ -56,7 +56,7 @@ export function ConnectQuickBooks({ onConnected }: ConnectQuickBooksProps) {
             {/* Clean, unboxed logo */}
             <div className="mb-6">
                 <Image
-                    src="/qb.png"
+                    src="/intuit.png"
                     alt="Intuit QuickBooks"
                     width={130}
                     height={40}
