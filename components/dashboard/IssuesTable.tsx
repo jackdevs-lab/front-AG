@@ -1,8 +1,9 @@
+//components/dashboard/IssuesTable.tsx
 'use client';
 
 import React, { useState, useMemo } from 'react';
 import { Issue, Severity, DiagnosticEntity } from '@/types/diagnostic';
-import { IssueList } from '@/components/dashboard/IssueList';   // ✅ NEW
+import { IssueList } from '@/components/dashboard/IssueList';
 import { SubscriptionButton } from '@/components/billing/SubscriptionButton';
 import {
     Table,
@@ -12,7 +13,7 @@ import {
     TableHeader,
     TableRow
 } from '@/components/ui/table';
-import { AlertCircle, ChevronDown, ChevronRight, Info, ShieldAlert, FileSearch, Lock } from 'lucide-react';
+import { AlertCircle, ChevronDown, ChevronRight, Info, ShieldAlert, FileSearch } from 'lucide-react';
 import { cn } from '@/lib/utils/cn';
 
 const SEVERITY_PRIORITY: Record<string, number> = {
@@ -23,32 +24,75 @@ const SEVERITY_PRIORITY: Record<string, number> = {
 
 interface IssuesTableProps {
     issues: Issue[];
+    perRuleTotals?: PerRuleTotal[];
     filterType: string | null;
     locked?: boolean;
     connectionId?: string;
 }
 
+/**
+ * One row of a multi-currency exposure breakdown.
+ * Mirrors useDiagnosticMetrics.CurrencyBucket — kept structurally identical
+ * so header and table cannot drift.
+ */
+interface CurrencyBucket {
+    currency: string;
+    amount: number;
+}
+export interface PerRuleTotal {
+    ruleId: string;
+    ruleName: string;
+    severity: Severity;
+    issueCount: number;
+    entityCount: number;
+    exposureByCurrency: Record<string, number>;
+    currencyBreakdown: CurrencyBucket[];
+}
 interface GroupedRule {
     ruleId: string;
     ruleName: string;
     severity: Severity;
     totalEntities: number;
+    /** Primary-currency total — kept for backward compat / aria labels. */
     totalExposure: number;
+    /** Primary currency (largest non-zero bucket). */
     currency: string;
+    /** Full map of exposure per currency — SOURCE OF TRUTH. */
     exposureByCurrency: Record<string, number>;
+    /** Deterministic, sorted list of every non-zero currency bucket. */
+    currencyBreakdown: CurrencyBucket[];
     mergedEntities: DiagnosticEntity[];
     mergedEntityIds: string[];
     representativeMessage: string;
     latestIssue: Issue;
-    allIssues: Issue[];   // ✅ NEW — passed to <IssueList>
+    allIssues: Issue[];
 }
 
-export function IssuesTable({ issues = [], filterType, locked = false, connectionId }: IssuesTableProps) {
-    return <UnlockedIssuesTable issues={issues} filterType={filterType} locked={locked} connectionId={connectionId} />;
+/**
+ * Same sort as useDiagnosticMetrics.buildCurrencyBreakdown:
+ *   amount desc, then currency code asc.
+ * Keeping the two identical is what guarantees the header's primary
+ * and the row's primary pick the same bucket when amounts tie.
+ */
+function buildCurrencyBreakdown(
+    byCurrency: Record<string, number>,
+): CurrencyBucket[] {
+    return Object.entries(byCurrency)
+        .filter(([, v]) => v !== 0)
+        .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+        .map(([currency, amount]) => ({ currency, amount }));
 }
 
-function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { issues: Issue[]; filterType: string | null; locked?: boolean; connectionId?: string }) {
-    // ✅ CHANGED: track which rule is expanded, not a selected group
+export function IssuesTable({ issues = [], perRuleTotals, filterType, locked = false, connectionId }: IssuesTableProps) {
+    return <UnlockedIssuesTable issues={issues} perRuleTotals={perRuleTotals} filterType={filterType} locked={locked} connectionId={connectionId} />;
+}
+
+function UnlockedIssuesTable({
+    issues, perRuleTotals, filterType, locked, connectionId,
+}: {
+    issues: Issue[]; perRuleTotals?: PerRuleTotal[]; filterType: string | null;
+    locked?: boolean; connectionId?: string;
+}) {
     const [expandedRuleId, setExpandedRuleId] = useState<string | null>(null);
     const [showPaywall, setShowPaywall] = useState(false);
 
@@ -61,6 +105,33 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
     }, [issues, filterType]);
 
     const groupedIssues = useMemo<Array<[string, GroupedRule]>>(() => {
+        if (Array.isArray(perRuleTotals) && perRuleTotals.length > 0) {
+            return perRuleTotals
+                .map<[string, GroupedRule]>(r => {
+                    const attachedIssues = filteredIssues.filter(i => i.ruleId === r.ruleId);
+                    return [
+                        r.ruleId,
+                        {
+                            ruleId: r.ruleId,
+                            ruleName: r.ruleName,
+                            severity: r.severity,
+                            totalEntities: r.entityCount,
+                            totalExposure: r.currencyBreakdown[0]?.amount ?? 0,
+                            currency: r.currencyBreakdown[0]?.currency ?? 'USD',
+                            exposureByCurrency: r.exposureByCurrency,
+                            currencyBreakdown: r.currencyBreakdown,
+                            mergedEntities: [],
+                            mergedEntityIds: [],
+                            representativeMessage: attachedIssues[0]?.message ?? '',
+                            latestIssue: attachedIssues[0] as Issue,
+                            allIssues: attachedIssues,
+                        },
+                    ];
+                })
+                .sort((a, b) =>
+                    (SEVERITY_PRIORITY[b[1].severity] ?? 0) - (SEVERITY_PRIORITY[a[1].severity] ?? 0),
+                );
+        }
         const groups: Record<string, GroupedRule> = {};
 
         filteredIssues.forEach(issue => {
@@ -73,17 +144,18 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
                     totalExposure: 0,
                     currency: issue.currency || 'USD',
                     exposureByCurrency: {},
+                    currencyBreakdown: [],
                     mergedEntities: [],
                     mergedEntityIds: [],
                     representativeMessage: issue.message || '',
                     latestIssue: issue,
-                    allIssues: [],   // ✅ NEW
+                    allIssues: [],
                 };
             }
 
             const g = groups[issue.ruleId];
 
-            g.allIssues.push(issue);   // ✅ NEW — raw issue list for <IssueList>
+            g.allIssues.push(issue);
             g.totalEntities += issue.entityCount ?? 0;
 
             const issueCurrency = issue.currency || g.currency || 'USD';
@@ -114,19 +186,18 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
             }
         });
 
+        // Fill currencyBreakdown for every group. `totalExposure` and
+        // `currency` are derived from breakdown[0] so the "primary" is
+        // always the same deterministic bucket the header picks.
         Object.values(groups).forEach(g => {
-            const currencies = Object.keys(g.exposureByCurrency);
-            if (currencies.length === 0) {
+            const breakdown = buildCurrencyBreakdown(g.exposureByCurrency);
+            g.currencyBreakdown = breakdown;
+            if (breakdown.length === 0) {
                 g.totalExposure = 0;
-            } else if (currencies.length === 1) {
-                g.currency = currencies[0];
-                g.totalExposure = g.exposureByCurrency[g.currency];
+                g.currency = 'USD'; // stable default; not displayed when 0
             } else {
-                const primary = currencies.sort(
-                    (a, b) => g.exposureByCurrency[b] - g.exposureByCurrency[a]
-                )[0];
-                g.currency = primary;
-                g.totalExposure = g.exposureByCurrency[primary];
+                g.currency = breakdown[0].currency;
+                g.totalExposure = breakdown[0].amount;
             }
         });
 
@@ -135,14 +206,13 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
             const priorityB = SEVERITY_PRIORITY[b[1].severity] || 0;
             return priorityB - priorityA;
         });
-    }, [filteredIssues]);
+    }, [filteredIssues, perRuleTotals]);
 
     const handleRowClick = (group: GroupedRule) => {
         if (locked) {
             setShowPaywall(true);
             return;
         }
-        // ✅ CHANGED: toggle inline expansion
         setExpandedRuleId(prev => (prev === group.ruleId ? null : group.ruleId));
     };
 
@@ -186,9 +256,8 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
                     </TableHeader>
                     <TableBody>
                         {groupedIssues.map(([ruleId, group]) => {
-                            const currencyCount = Object.keys(group.exposureByCurrency).length;
-                            const mixedCurrency = currencyCount > 1;
                             const isExpanded = expandedRuleId === ruleId;
+                            const isMultiCurrency = group.currencyBreakdown.length > 1;
 
                             return (
                                 <React.Fragment key={ruleId}>
@@ -235,17 +304,26 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
                                             {group.totalEntities.toLocaleString()}
                                         </TableCell>
                                         <TableCell
-                                            className="w-[20%] py-5 text-right font-mono text-xs font-semibold text-rose-600"
-                                            title={mixedCurrency
-                                                ? `Mixed currencies — showing ${group.currency} portion only`
+                                            className="w-[20%] py-5 text-right font-mono text-xs font-semibold text-rose-600 align-top"
+                                            title={isMultiCurrency
+                                                ? `Multi-currency: ${group.currencyBreakdown
+                                                    .map(b => `${b.currency} ${b.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+                                                    .join(' + ')}`
                                                 : undefined}
                                         >
-                                            {new Intl.NumberFormat('en-US', {
-                                                style: 'currency',
-                                                currency: group.currency || 'USD'
-                                            }).format(group.totalExposure)}
-                                            {mixedCurrency && (
-                                                <span className="ml-1 text-[9px] text-zinc-400 font-normal">*</span>
+                                            {group.currencyBreakdown.length === 0 ? (
+                                                <span className="text-zinc-400">—</span>
+                                            ) : (
+                                                <div className="flex flex-col items-end gap-0.5">
+                                                    {group.currencyBreakdown.map(({ currency, amount }) => (
+                                                        <span key={currency} className="tabular-nums">
+                                                            {new Intl.NumberFormat('en-US', {
+                                                                style: 'currency',
+                                                                currency,
+                                                            }).format(amount)}
+                                                        </span>
+                                                    ))}
+                                                </div>
                                             )}
                                         </TableCell>
                                         <TableCell className="w-[10%] py-5 text-right pr-0">
@@ -257,7 +335,6 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
                                         </TableCell>
                                     </TableRow>
 
-                                    {/* ✅ NEW: Inline IssueList expansion */}
                                     {isExpanded && !locked && (
                                         <TableRow className="hover:bg-transparent border-b border-zinc-100">
                                             <TableCell colSpan={5} className="p-0">
@@ -289,7 +366,6 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
                         className="relative bg-white rounded-3xl shadow-2xl max-w-md w-full overflow-hidden border border-zinc-100 animate-in zoom-in-95 duration-200"
                         onClick={(e) => e.stopPropagation()}
                     >
-                        {/* Top gradient banner with icon */}
                         <div className="relative px-6 pt-8 pb-6 text-center bg-gradient-to-b from-zinc-50 to-white border-b border-zinc-100">
                             <button
                                 onClick={() => setShowPaywall(false)}
@@ -301,15 +377,11 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
                                 </svg>
                             </button>
 
-
-
-
                             <p className="text-xs text-zinc-500 font-normal mt-2 max-w-xs mx-auto leading-relaxed">
                                 See every affected record, exact exposure amounts, and open any entry directly in QuickBooks — all from one workspace.
                             </p>
                         </div>
 
-                        {/* Feature list */}
                         <div className="px-6 py-5 space-y-3">
                             {[
                                 { title: 'Individual entity findings', desc: 'Every duplicate, orphan, or anomaly listed with ID and amount' },
@@ -335,7 +407,6 @@ function UnlockedIssuesTable({ issues, filterType, locked, connectionId }: { iss
                             ))}
                         </div>
 
-                        {/* CTA */}
                         <div className="px-6 pb-6 pt-2 space-y-3">
                             {connectionId && (
                                 <SubscriptionButton

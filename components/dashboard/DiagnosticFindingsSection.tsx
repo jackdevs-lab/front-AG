@@ -124,6 +124,7 @@ export function DiagnosticFindingsSection({
                     ) : (
                         <IssuesTable
                             issues={visibleIssues}
+                            perRuleTotals={(latestDiagnostics as any)?.perRuleTotals}
                             filterType={debouncedFilterType}
                             locked={isLocked}
                             connectionId={selectedConnectionId || ""}
