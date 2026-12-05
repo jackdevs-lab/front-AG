@@ -4,13 +4,30 @@ import React from 'react';
 import { Users, TrendingDown, AlertTriangle } from 'lucide-react';
 import { cn } from '@/lib/utils/cn';
 
+/**
+ * One row of a multi-currency exposure breakdown.
+ * Mirrors useDiagnosticMetrics.CurrencyBucket and IssuesTable.CurrencyBucket.
+ */
+interface CurrencyBucket {
+    currency: string;
+    amount: number;
+}
+
 interface Metrics {
     isTeaser: boolean;
     totalEntities: number;
     totalExposure?: string | number | null;
     currency?: string;
-    // ✅ NEW: exposed by the updated `useDiagnosticMetrics`
+    /** Full map of exposure per currency — legacy shape, kept for compat. */
     exposureByCurrency?: Record<string, number>;
+    /**
+     * Deterministic sorted breakdown — SOURCE OF TRUTH for rendering.
+     * When present, the card renders every bucket stacked, matching the
+     * per-rule rows in IssuesTable.
+     */
+    currencyBreakdown?: CurrencyBucket[];
+    /** True when currencyBreakdown.length > 1. */
+    hasMixedCurrency?: boolean;
 }
 
 interface Props {
@@ -19,23 +36,12 @@ interface Props {
     error?: Error | string | null;
 }
 
-/**
- * Format a currency value.
- *
- * - Already-formatted strings (e.g. "$1,234.56", "KES 1,234.56") are returned as-is.
- * - Numeric values are formatted with the supplied ISO-4217 currency code.
- * - If the code is empty/invalid, we render a plain decimal number — no
- *   fabricated "USD" symbol — so the UI never lies about currency.
- * - `undefined` keeps the historical USD default (backward compatibility for
- *   call sites that haven't been migrated yet).
- */
 function formatCurrency(
     value: string | number | null | undefined,
     currency?: string
 ): string {
     if (value === null || value === undefined) return '—';
 
-    // Already-formatted string — return verbatim
     if (typeof value === 'string' && /[^\d.,\s-]/.test(value)) {
         return value;
     }
@@ -46,13 +52,11 @@ function formatCurrency(
 
     if (Number.isNaN(numericValue)) return '—';
 
-    // `undefined` → legacy USD default.  Explicit '' → "currency unknown".
     const fallbackCode = currency === undefined ? 'USD' : currency;
     const code = (fallbackCode ?? '').trim().toUpperCase();
     const isIso = /^[A-Z]{3}$/.test(code);
 
     if (!isIso) {
-        // Unknown currency — show plain decimal, no symbol
         return new Intl.NumberFormat('en-US', {
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
@@ -66,7 +70,6 @@ function formatCurrency(
             minimumFractionDigits: 2,
         }).format(numericValue);
     } catch {
-        // Defensive fallback — Intl rejected the code we thought was valid
         return `${code} ${new Intl.NumberFormat('en-US', {
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
@@ -78,14 +81,28 @@ export function ImpactScopeCard({ metrics, isLoading, error }: Props) {
     const isError = !!error && !isLoading;
     const hasNoData = !metrics && !isLoading && !isError;
 
-    // ✅ NEW: surface mixed-currency situations instead of silently showing
-    //         only the largest bucket as if it were the whole total.
-    const nonZeroBuckets = metrics?.exposureByCurrency
-        ? Object.keys(metrics.exposureByCurrency).filter(
-            (k) => metrics.exposureByCurrency![k] !== 0
-        )
-        : [];
-    const isMixedCurrency = nonZeroBuckets.length > 1;
+    /**
+     * Prefer the deterministic breakdown. Fall back to the legacy
+     * exposureByCurrency map (single-currency teaser path), and as a final
+     * fallback synthesize one bucket from totalExposure + currency.
+     */
+    const currencyBreakdown: CurrencyBucket[] = (() => {
+        if (Array.isArray(metrics?.currencyBreakdown) && metrics.currencyBreakdown.length > 0) {
+            return metrics.currencyBreakdown;
+        }
+        if (metrics?.exposureByCurrency && Object.keys(metrics.exposureByCurrency).length > 0) {
+            return Object.entries(metrics.exposureByCurrency)
+                .filter(([, v]) => v !== 0)
+                .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+                .map(([currency, amount]) => ({ currency, amount }));
+        }
+        if (typeof metrics?.totalExposure === 'number' && metrics.totalExposure !== 0) {
+            return [{ currency: metrics.currency ?? 'USD', amount: metrics.totalExposure }];
+        }
+        return [];
+    })();
+
+    const isMixedCurrency = currencyBreakdown.length > 1;
 
     return (
         <article
@@ -121,36 +138,42 @@ export function ImpactScopeCard({ metrics, isLoading, error }: Props) {
                     <span className="text-xs text-slate-500">Affected Entities</span>
                 </div>
 
-                <div className="flex items-center justify-between pt-4 border-t border-slate-100">
-                    <div className="flex flex-col">
+                <div className="flex items-start justify-between pt-4 border-t border-slate-100 gap-3">
+                    <div className="flex flex-col min-w-0">
                         <span className="text-xs text-slate-500 mb-0.5">
                             Estimated Exposure
                             {isMixedCurrency && !isLoading && !isError && !hasNoData && (
                                 <span
-                                    className="ml-1 text-slate-400"
-                                    title="Mixed currencies — value shown is the largest bucket only. Per-currency breakdown available in the ledger."
+                                    className="ml-1 text-slate-400 font-normal"
+                                    title="Multi-currency — each currency is shown in full."
                                 >
-                                    (partial)
+                                    (multi-currency)
                                 </span>
                             )}
                         </span>
                         {isLoading ? (
                             <div className="h-5 w-24 bg-slate-100 rounded" />
+                        ) : isError ? (
+                            <span className="text-sm font-semibold text-red-600">Unavailable</span>
+                        ) : hasNoData ? (
+                            <span className="text-sm font-semibold text-slate-900">—</span>
+                        ) : currencyBreakdown.length === 0 ? (
+                            <span className="text-sm font-semibold text-slate-400">—</span>
                         ) : (
-                            <span className={cn(
-                                "text-sm font-semibold",
-                                isError ? "text-red-600" : "text-slate-900"
-                            )}>
-                                {isError
-                                    ? 'Unavailable'
-                                    : hasNoData
-                                        ? '—'
-                                        : formatCurrency(metrics?.totalExposure, metrics?.currency)}
-                            </span>
+                            <div className="flex flex-col gap-0.5">
+                                {currencyBreakdown.map(({ currency, amount }) => (
+                                    <span
+                                        key={currency}
+                                        className="text-sm font-semibold text-slate-900 tabular-nums"
+                                    >
+                                        {formatCurrency(amount, currency)}
+                                    </span>
+                                ))}
+                            </div>
                         )}
                     </div>
                     {!isError && !hasNoData && !isLoading && (
-                        <TrendingDown className="h-4 w-4 text-slate-400" />
+                        <TrendingDown className="h-4 w-4 text-slate-400 shrink-0 mt-1" />
                     )}
                 </div>
             </div>

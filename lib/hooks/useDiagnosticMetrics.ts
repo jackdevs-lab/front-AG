@@ -1,9 +1,11 @@
 import { useMemo } from 'react';
 
-/**
- * Shape returned by the hook. `currency` is new — consumers (ImpactScopeCard)
- * should use it instead of defaulting to USD.
- */
+/** One row of a multi-currency exposure breakdown. */
+export interface CurrencyBucket {
+    currency: string;
+    amount: number;
+}
+
 export interface DiagnosticMetrics {
     isTeaser: boolean;
     healthScore: number;
@@ -13,11 +15,17 @@ export interface DiagnosticMetrics {
     critical: number;
     warning: number;
     totalEntities: number;
+    /** Primary-currency total — kept for backward compat. Consumers that
+     *  need to reconcile against the rules table must read currencyBreakdown. */
     totalExposure: number;
-    /** ✅ NEW: primary currency for totalExposure. Empty string means "unknown". */
+    /** Primary currency (largest non-zero bucket). Empty = unknown. */
     currency: string;
-    /** ✅ NEW: exact exposure bucketed per currency (for mixed-currency connections). */
+    /** Full map of exposure per currency — SOURCE OF TRUTH. */
     exposureByCurrency: Record<string, number>;
+    /** Deterministic, sorted list of every non-zero currency bucket. */
+    currencyBreakdown: CurrencyBucket[];
+    /** True when currencyBreakdown.length > 1. */
+    hasMixedCurrency: boolean;
     scoreBreakdown?: any;
 }
 
@@ -33,11 +41,14 @@ const EMPTY_METRICS: DiagnosticMetrics = {
     totalExposure: 0,
     currency: '',
     exposureByCurrency: {},
+    currencyBreakdown: [],
+    hasMixedCurrency: false,
 };
 
 /**
- * Pick the "primary" currency from a per-currency exposure map.
  * Largest bucket wins; ties broken alphabetically for determinism.
+ * NOTE: IssuesTable.tsx MUST use the exact same rule so the header pick
+ * and the table pick cannot diverge on a tie.
  */
 function pickPrimaryCurrency(byCurrency: Record<string, number>): string {
     const entries = Object.entries(byCurrency).filter(([, v]) => v !== 0);
@@ -47,9 +58,19 @@ function pickPrimaryCurrency(byCurrency: Record<string, number>): string {
 }
 
 /**
- * Resolve the connection's currency from the various places the backend has
- * stored it over time. Order matters — most authoritative first.
+ * Deterministic per-currency breakdown. Sorted by amount desc, then
+ * currency code asc. This is what both the header card and the rules
+ * table render — same shape, same order, same math.
  */
+function buildCurrencyBreakdown(
+    byCurrency: Record<string, number>,
+): CurrencyBucket[] {
+    return Object.entries(byCurrency)
+        .filter(([, v]) => v !== 0)
+        .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+        .map(([currency, amount]) => ({ currency, amount }));
+}
+
 function resolveCurrency(diagnostics: any, issues: any[], summary: any, meta: any): string {
     return (
         diagnostics?.currency ||
@@ -72,7 +93,6 @@ export function useDiagnosticMetrics(diagnostics: any): DiagnosticMetrics {
         // Path 1: Pre-aggregated teaser/summary (locked runs)
         // ─────────────────────────────────────────────────────────────
         if (isTeaser && summary) {
-            // ✅ Also fall back to meta.totalExposure (LockedDiagnosticRun)
             const totalExposure =
                 summary.totalExposure ??
                 meta?.totalExposure ??
@@ -84,9 +104,9 @@ export function useDiagnosticMetrics(diagnostics: any): DiagnosticMetrics {
                 diagnostics.currency ||
                 '';
 
-            // Build exposureByCurrency if backend gave a single-currency figure
             const exposureByCurrency: Record<string, number> =
                 currency && totalExposure ? { [currency]: totalExposure } : {};
+            const currencyBreakdown = buildCurrencyBreakdown(exposureByCurrency);
 
             return {
                 isTeaser: true,
@@ -103,6 +123,8 @@ export function useDiagnosticMetrics(diagnostics: any): DiagnosticMetrics {
                 totalExposure,
                 currency,
                 exposureByCurrency,
+                currencyBreakdown,
+                hasMixedCurrency: currencyBreakdown.length > 1,
                 scoreBreakdown: diagnostics.scoreBreakdown,
             };
         }
@@ -110,9 +132,6 @@ export function useDiagnosticMetrics(diagnostics: any): DiagnosticMetrics {
         // ─────────────────────────────────────────────────────────────
         // Path 2: Unlocked / subscribed — compute from diagnostics.issues
         // ─────────────────────────────────────────────────────────────
-        // ✅ FIX: read `issues` (not `findings` — DiagnosticRun never had
-        //        a `findings` field, only `issues`). Keep `findings` as a
-        //        defensive fallback in case some older backend returns it.
         const issues: any[] = Array.isArray(diagnostics.issues)
             ? diagnostics.issues
             : Array.isArray(diagnostics.findings)
@@ -125,16 +144,20 @@ export function useDiagnosticMetrics(diagnostics: any): DiagnosticMetrics {
         const uniqueEntities = new Set<string>();
         const exposureByCurrency: Record<string, number> = {};
         const defaultCurrency = resolveCurrency(diagnostics, issues, summary, meta);
+        const serverBreakdown: Record<string, number> | undefined =
+            diagnostics.currencyBreakdown && typeof diagnostics.currencyBreakdown === 'object'
+                ? (diagnostics.currencyBreakdown as Record<string, number>)
+                : undefined;
 
+        const hasServerBreakdown =
+            !!serverBreakdown && Object.keys(serverBreakdown).length > 0;
         issues.forEach((item: any) => {
             if (item?.severity === 'CRITICAL') critical++;
             if (item?.severity === 'WARNING') warning++;
 
-            // ✅ Each Issue carries `entityCount` (summary API) — sum those.
             if (typeof item?.entityCount === 'number') {
                 entitiesFromCount += item.entityCount;
             }
-            // Some issues may carry entity ids directly — dedupe those.
             if (Array.isArray(item?.entities)) {
                 item.entities.forEach((e: any) => {
                     if (e?.id) uniqueEntities.add(String(e.id));
@@ -146,32 +169,33 @@ export function useDiagnosticMetrics(diagnostics: any): DiagnosticMetrics {
                 });
             }
 
-            // ✅ Bucket exposure per currency — never add USD + KES together.
-            const amount = Number(item?.exposureAmount) || 0;
-            if (amount !== 0) {
-                const cur = item?.currency || defaultCurrency || 'USD';
-                exposureByCurrency[cur] = (exposureByCurrency[cur] || 0) + amount;
+            if (!hasServerBreakdown) {
+                const amount = Number(item?.exposureAmount) || 0;
+                if (amount !== 0) {
+                    const cur = item?.currency || defaultCurrency || 'USD';
+                    exposureByCurrency[cur] = (exposureByCurrency[cur] || 0) + amount;
+                }
             }
         });
+        if (hasServerBreakdown) {
+            for (const [currency, amount] of Object.entries(serverBreakdown!)) {
+                if (amount !== 0) exposureByCurrency[currency] = amount;
+            }
+        }
 
-        // Derive totalExposure from the biggest bucket + pick that currency.
         const primaryCurrency = pickPrimaryCurrency(exposureByCurrency);
         const totalExposureFromIssues = primaryCurrency
             ? exposureByCurrency[primaryCurrency]
             : 0;
 
-        // ✅ Backend-provided fallbacks (summary / meta / top-level)
         const backendExposure =
             summary?.totalExposure ??
             meta?.totalExposure ??
             diagnostics.totalExposure ??
             0;
 
-        // Prefer the value we computed from issues (it is what the table rows
-        // show). Fall back to backend only when we had nothing to sum.
         const totalExposure = totalExposureFromIssues || backendExposure;
 
-        // Currency: prefer the one from issues, then fall back to backend.
         const currency =
             primaryCurrency ||
             defaultCurrency ||
@@ -179,13 +203,14 @@ export function useDiagnosticMetrics(diagnostics: any): DiagnosticMetrics {
             meta?.currency ||
             '';
 
-        // If we fell back to backendExposure but have no bucket yet, seed one
+        // Seed a bucket if we fell back to the backend total with no
+        // per-issue exposure — keeps the breakdown populated for display.
         if (!primaryCurrency && currency && totalExposure) {
             exposureByCurrency[currency] = totalExposure;
         }
 
-        // Entity count: prefer dedupe-from-entities, then summed entityCount,
-        // then backend aggregate.
+        const currencyBreakdown = buildCurrencyBreakdown(exposureByCurrency);
+
         const totalEntities =
             uniqueEntities.size ||
             entitiesFromCount ||
@@ -210,6 +235,8 @@ export function useDiagnosticMetrics(diagnostics: any): DiagnosticMetrics {
             totalExposure,
             currency,
             exposureByCurrency,
+            currencyBreakdown,
+            hasMixedCurrency: currencyBreakdown.length > 1,
             scoreBreakdown: diagnostics.scoreBreakdown,
         };
     }, [diagnostics]);
